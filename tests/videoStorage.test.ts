@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
+import { totalVideoChunks, VIDEO_CHUNK_BYTES } from "../lib/videoLimits.js";
 import { parseByteRange, videoExtension, videoFilePath } from "../lib/videoStorage.js";
 
 describe("video uploads", () => {
@@ -20,5 +21,12 @@ describe("video uploads", () => {
     assert.throws(() => videoFilePath("../user", "clip.mp4"));
     assert.throws(() => videoFilePath("user-1", "../clip.mp4"));
     assert.match(videoFilePath("user-1", "clip.mp4"), /user-1[\\/]clip\.mp4$/);
+  });
+
+  it("splits large videos into fixed chunks", () => {
+    assert.equal(totalVideoChunks(1), 1);
+    assert.equal(totalVideoChunks(VIDEO_CHUNK_BYTES), 1);
+    assert.equal(totalVideoChunks(VIDEO_CHUNK_BYTES + 1), 2);
+    assert.equal(totalVideoChunks(12 * 1024 * 1024), 3);
   });
 });

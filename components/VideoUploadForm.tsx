@@ -2,7 +2,7 @@
 
 import { useRouter } from "next/navigation";
 import { useState } from "react";
-import { MAX_VIDEO_BYTES, MAX_VIDEO_LABEL } from "../lib/videoLimits";
+import { MAX_VIDEO_BYTES, MAX_VIDEO_LABEL, VIDEO_CHUNK_BYTES, formatBytes } from "../lib/videoLimits";
 
 export function VideoUploadForm() {
   const router = useRouter();
@@ -36,17 +36,28 @@ export function VideoUploadForm() {
     setBusy(true);
     setError("");
     setProgress(0);
-    setStatus("Đang tải video lên…");
+    setStatus("Đang chuẩn bị tải lên…");
 
+    let uploadId = "";
     try {
-      const body = new FormData();
-      body.append("title", cleanTitle);
-      body.append("file", file);
-      const payload = await uploadVideo(body, setProgress);
+      const session = await startSession({
+        title: cleanTitle,
+        filename: file.name,
+        byteSize: file.size
+      });
+      uploadId = session.uploadId;
+      const payload = await uploadFileInChunks(file, session, (next) => {
+        setProgress(next.percent);
+        setStatus(next.status);
+      });
+      setProgress(100);
       setStatus("Đã lưu. Đang mở trình phát…");
       router.push(`/videos/${payload.id}`);
       router.refresh();
     } catch (uploadError) {
+      if (uploadId) {
+        void fetch(`/api/videos/uploads/${uploadId}`, { method: "DELETE" }).catch(() => undefined);
+      }
       setError(uploadError instanceof Error ? uploadError.message : "Tải video thất bại.");
       setStatus("");
     } finally {
@@ -83,15 +94,21 @@ export function VideoUploadForm() {
         className="mt-2 block w-full text-sm text-stone-600 file:mr-3 file:rounded-full file:border-0 file:bg-brand file:px-4 file:py-2 file:font-medium file:text-white"
       />
       <p className="mt-2 text-sm text-stone-500">
-        MP4 xem ổn định nhất. Dung lượng tối đa {MAX_VIDEO_LABEL}. Video chỉ hiện trong tài khoản của bạn.
+        MP4 xem ổn định nhất. Tối đa {MAX_VIDEO_LABEL}. Video lớn được gửi từng phần {formatBytes(VIDEO_CHUNK_BYTES)} để không bị treo.
       </p>
-      {file ? <p className="mt-2 text-sm text-stone-600">{file.name}</p> : null}
+      {file ? (
+        <p className="mt-2 text-sm text-stone-600">
+          {file.name} · {formatBytes(file.size)}
+        </p>
+      ) : null}
       {busy ? (
         <div className="mt-4" aria-live="polite">
           <div className="h-2 overflow-hidden rounded-full bg-stone-100">
-            <div className="h-full bg-brand transition-all" style={{ width: `${Math.max(progress, 8)}%` }} />
+            <div className="h-full bg-brand transition-all" style={{ width: `${Math.max(progress, 4)}%` }} />
           </div>
-          <p className="mt-2 text-sm text-stone-600">{status}</p>
+          <p className="mt-2 text-sm text-stone-600">
+            {status} · {progress}%
+          </p>
         </div>
       ) : null}
       {error ? (
@@ -106,24 +123,105 @@ export function VideoUploadForm() {
   );
 }
 
-function uploadVideo(body: FormData, onProgress: (value: number) => void): Promise<{ id: string; title: string }> {
+type UploadSession = {
+  uploadId: string;
+  chunkSize: number;
+  totalChunks: number;
+  byteSize: number;
+};
+
+async function startSession(input: { title: string; filename: string; byteSize: number }): Promise<UploadSession> {
+  const response = await fetch("/api/videos/uploads", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input)
+  });
+  const payload = (await response.json()) as UploadSession & { error?: string };
+  if (!response.ok || !payload.uploadId) {
+    throw new Error(payload.error ?? "Không tạo được phiên tải lên.");
+  }
+  return payload;
+}
+
+async function uploadFileInChunks(
+  file: File,
+  session: UploadSession,
+  onProgress: (value: { percent: number; status: string }) => void
+): Promise<{ id: string; title: string }> {
+  const chunkSize = session.chunkSize || VIDEO_CHUNK_BYTES;
+  const totalChunks = session.totalChunks || Math.ceil(file.size / chunkSize);
+
+  for (let index = 0; index < totalChunks; index += 1) {
+    const start = index * chunkSize;
+    const end = Math.min(start + chunkSize, file.size);
+    const blob = file.slice(start, end);
+    await sendChunk(session.uploadId, index, blob, (loaded) => {
+      const overall = start + loaded;
+      const percent = Math.min(99, Math.round((overall / file.size) * 100));
+      onProgress({
+        percent,
+        status: `Đang tải phần ${index + 1}/${totalChunks}…`
+      });
+    });
+  }
+
+  onProgress({ percent: 99, status: "Đang hoàn tất…" });
+  const response = await fetch(`/api/videos/uploads/${session.uploadId}/complete`, { method: "POST" });
+  const payload = (await response.json()) as { id?: string; title?: string; error?: string };
+  if (!response.ok || !payload.id) {
+    throw new Error(payload.error ?? "Không hoàn tất được video.");
+  }
+  return { id: payload.id, title: payload.title ?? "" };
+}
+
+function sendChunk(
+  uploadId: string,
+  index: number,
+  blob: Blob,
+  onProgress: (loaded: number) => void,
+  attempt = 1
+): Promise<void> {
   return new Promise((resolve, reject) => {
     const request = new XMLHttpRequest();
-    request.open("POST", "/api/videos/upload");
+    request.open("PUT", `/api/videos/uploads/${uploadId}/chunks/${index}`);
+    request.timeout = 10 * 60 * 1000;
     request.upload.onprogress = (event) => {
       if (event.lengthComputable) {
-        onProgress(Math.round((event.loaded / event.total) * 100));
+        onProgress(event.loaded);
       }
     };
     request.onload = () => {
-      const payload = JSON.parse(request.responseText || "{}") as { id?: string; title?: string; error?: string };
-      if (request.status >= 400 || !payload.id) {
-        reject(new Error(payload.error ?? "Tải video thất bại."));
+      let payload: { error?: string } = {};
+      try {
+        payload = JSON.parse(request.responseText || "{}") as { error?: string };
+      } catch {
+        payload = {};
+      }
+      if (request.status >= 400) {
+        if (attempt < 3 && request.status >= 500) {
+          void sendChunk(uploadId, index, blob, onProgress, attempt + 1).then(resolve, reject);
+          return;
+        }
+        reject(new Error(payload.error ?? `Tải phần ${index + 1} thất bại.`));
         return;
       }
-      resolve({ id: payload.id, title: payload.title ?? "" });
+      onProgress(blob.size);
+      resolve();
     };
-    request.onerror = () => reject(new Error("Mất kết nối khi tải video."));
-    request.send(body);
+    request.onerror = () => {
+      if (attempt < 3) {
+        void sendChunk(uploadId, index, blob, onProgress, attempt + 1).then(resolve, reject);
+        return;
+      }
+      reject(new Error("Mất kết nối khi tải video."));
+    };
+    request.ontimeout = () => {
+      if (attempt < 3) {
+        void sendChunk(uploadId, index, blob, onProgress, attempt + 1).then(resolve, reject);
+        return;
+      }
+      reject(new Error("Hết thời gian chờ khi tải video."));
+    };
+    request.send(blob);
   });
 }
