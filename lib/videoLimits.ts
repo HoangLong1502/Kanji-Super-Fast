@@ -1,6 +1,8 @@
 export const MAX_VIDEO_BYTES = 8 * 1024 * 1024 * 1024;
 export const MAX_VIDEO_LABEL = "8GB";
 export const MAX_VIDEO_TITLE = 120;
+/** Keep under Next.js middleware body clone limit so large videos do not stall. */
+export const VIDEO_CHUNK_BYTES = 4 * 1024 * 1024;
 
 const UNITS = ["KB", "MB", "GB", "TB"];
 
@@ -21,4 +23,11 @@ export function formatBytes(bytes: number): string {
 
   const digits = value >= 10 || Number.isInteger(value) ? 0 : 1;
   return `${value.toFixed(digits)} ${UNITS[unit]}`;
+}
+
+export function totalVideoChunks(byteSize: number, chunkSize = VIDEO_CHUNK_BYTES): number {
+  if (!Number.isFinite(byteSize) || byteSize <= 0) {
+    return 0;
+  }
+  return Math.ceil(byteSize / chunkSize);
 }
